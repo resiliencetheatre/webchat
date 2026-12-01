@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Local chat</title><link rel="stylesheet" href="/chat.css"><script src="/chat.js" defer></script></head>
+<body><main>
+<header><div><h1>Local chat</h1></div><div class="account-controls"><button id="logout" type="button" hidden>Log out</button><div class="identity-block"><span id="identity"></span><span id="connection" role="status"></span></div></div></header>
+<p id="status" role="status">Connecting…</p>
+<section id="join" hidden>
+<form id="nick-form">
+<label for="nick">Nick</label><input id="nick" required maxlength="24" autocomplete="username">
+<label for="password">Password</label><input id="password" type="password" required autocomplete="current-password">
+<button id="auth-submit">Log in</button>
+</form>
+</section>
+<section id="room" hidden aria-label="Shared room"><aside id="participants" aria-labelledby="participants-heading"><h2 id="participants-heading">Participants</h2><p class="roster-note">All claimed nicks</p><ul id="participant-list"></ul></aside><div class="conversation" id="drop-zone"><ol id="messages" aria-live="polite" aria-relevant="additions"></ol><form id="send-form"><textarea id="text" aria-label="Message" aria-describedby="composer-shortcuts" rows="2" required placeholder="Write to the room…"></textarea><small id="composer-shortcuts">Enter to send · Shift+Enter for a new line</small><div class="send-row"><input type="file" id="file-picker" multiple hidden><button id="attach" type="button">Attach file</button><button id="send" type="submit">Send</button></div></form><section id="file-sharing" aria-label="Attachments"><button id="upload" type="button" hidden>Retry files</button><button id="discard-files" type="button" hidden>Discard pending</button><p id="upload-status" role="status"></p></section></div></section>
+</main></body></html>

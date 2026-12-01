@@ -1,0 +1,30 @@
+# Build and test output
+/webchat
+/build/
+__pycache__/
+*.pyc
+
+# Local databases, SQLite sidecars, and backups
+*.db
+*.db-*
+*.db.*
+*.sqlite
+*.sqlite-*
+*.sqlite.*
+*.sqlite3
+*.sqlite3-*
+*.sqlite3.*
+/local/
+
+# Local credentials and deployment material
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+/.agents/
+/.aws/
+/.codex/
+AGENTS.md
