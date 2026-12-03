@@ -12,7 +12,7 @@
 
 #file-sharing p{font-size:.85rem;color:#b5c7d5;overflow-wrap:anywhere;margin:8px 0 0}
 #upload-status:empty{display:none}
-.send-row button,#logout{margin:0;padding:8px 12px}
+.send-row button,.danger-button{margin:0;padding:8px 12px}
 #attach{background:#304552;color:#e1e9f1}
 #upload,#discard-files{margin-top:8px;padding:8px 12px}
 #drop-zone{border-radius:8px;outline:2px dashed transparent;outline-offset:8px}
@@ -48,4 +48,14 @@ main:has(#room:not([hidden])){
 #send-form{margin-top:20px}
 
 .account-controls{display:flex;align-items:center;gap:10px}
-#logout{background:#713e43;color:#f5e4e6;white-space:nowrap}
+.danger-button{background:#713e43;color:#f5e4e6;white-space:nowrap}
+
+@media (max-width:520px){
+  header{flex-wrap:wrap;gap:8px}
+  .account-controls{margin-left:auto;flex-wrap:wrap;justify-content:flex-end}
+  #erase-mine{white-space:normal}
+}
+
+.chat-heading{min-width:0}
+.chat-heading h1{font-size:1.15rem;line-height:1.15}
+#retention{display:block;font-size:.75rem;line-height:1.1;white-space:nowrap;margin-top:2px}

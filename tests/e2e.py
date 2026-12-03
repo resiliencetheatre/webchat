@@ -79,11 +79,15 @@ def main():
         base = f'http://127.0.0.1:{port}'
         process = None
 
-        def start(quota=None):
+        def start(quota=None, retention=None, erase=False):
             nonlocal process
             command = [str(ROOT / 'webchat'), '--port', str(port), '--db', db]
             if quota is not None:
                 command += ['--file-quota-mib', str(quota)]
+            if retention is not None:
+                command += ['--retention-hours', str(retention)]
+            if erase:
+                command.append('--erase-on-start')
             process = subprocess.Popen(command, stdout=subprocess.DEVNULL)
             for _ in range(100):
                 try:
@@ -99,7 +103,7 @@ def main():
             process.terminate()
             assert process.wait(timeout=5) == 0
 
-        password = 'example password + café'
+        password = 'abc+é!'
         replacement = 'replacement password'
         def invite(nick=None):
             args = [str(ROOT / 'webchat'), '--db', db, '--create-registration-url', '--base-url', base]
@@ -128,16 +132,23 @@ def main():
             start()
             alice, bob, guest = [Browser(base) for _ in range(3)]
             guest.request('/api/session', expected=401)
+            assert guest.last_headers['X-Webchat-Retention-Hours'] == '0'
             guest.request('/api/participants', expected=401)
             guest.request('/api/messages', expected=401)
             guest.request('/api/messages', {'text': 'intruder', 'client_message_id': 'x'}, expected=401)
             login(alice, 'Alice', expected=401)
             first = invite()
-            register(alice, 'Alice', first, expected=400, secret='too short')
+            register(alice, 'Alice', first, expected=400, secret='ééééé')
             registered = register(alice, 'Alice', first)
             register(guest, 'Another', first, expected=410)
             a = login(alice, 'ALICE')
             assert a == registered
+            other_device = Browser(base)
+            assert login(other_device, 'Alice') == a
+            assert alice.request('/api/session') == a
+            assert other_device.request('/api/session') == a
+            other_device.request('/api/logout', {})
+            assert alice.request('/api/session') == a
             cookie = next(iter(alice.jar))
             assert cookie.path == '/' and not cookie.domain_specified and not cookie.secure
             assert cookie.has_nonstandard_attr('HttpOnly') and cookie.get_nonstandard_attr('SameSite') == 'Lax'
@@ -210,6 +221,7 @@ def main():
             stop()
             with closing(sqlite3.connect(db)) as connection, connection:
                 connection.execute('DROP TABLE invites')
+                connection.execute('DROP TABLE history_state')
                 connection.execute('ALTER TABLE sessions DROP COLUMN expires')
                 connection.execute('ALTER TABLE participants DROP COLUMN credential')
                 connection.execute('DROP INDEX participants_active_nick')
@@ -336,10 +348,43 @@ def main():
             start()
             assert bob.request('/api/files/' + maximum['id']) == b'z' * (2 * 1024 * 1024)
             with closing(sqlite3.connect(db)) as connection, connection:
-                assert connection.execute('PRAGMA user_version').fetchone()[0] == 4
+                assert connection.execute('PRAGMA user_version').fetchone()[0] == 5
                 assert connection.execute('SELECT count(*) FROM messages').fetchone()[0] == 133
                 assert connection.execute('SELECT count(*) FROM attachments').fetchone()[0] == 5
                 assert connection.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+            stop()
+            with closing(sqlite3.connect(db)) as connection, connection:
+                for message, hours in ((uploaded, 49), (empty, 25), (maximum, 13), (chunked_message, 7)):
+                    connection.execute(
+                        "UPDATE messages SET created=strftime('%Y-%m-%dT%H:%M:%fZ','now',?) WHERE id=?",
+                        (f'-{hours} hours', message['id']),
+                    )
+            start()
+            assert bob.request(file_path) == payload
+            bob.request('/api/messages')
+            revision = int(bob.last_headers['X-Webchat-History-Revision'])
+            stop()
+            for hours, removed, kept in (
+                (48, uploaded, empty), (24, empty, maximum), (12, maximum, chunked_message),
+                (6, chunked_message, files[0])
+            ):
+                start(retention=hours)
+                assert bob.request('/api/session') == b
+                assert bob.last_headers['X-Webchat-Retention-Hours'] == str(hours)
+                bob.request('/api/messages?after=' + maximum['id'])
+                revision += 1
+                assert int(bob.last_headers['X-Webchat-History-Revision']) == revision
+                bob.request('/api/files/' + removed['id'], expected=404)
+                bob.request('/api/files/' + kept['id'])
+                with closing(sqlite3.connect(db)) as connection:
+                    assert connection.execute('SELECT 1 FROM messages WHERE id=?', (removed['id'],)).fetchone() is None
+                    assert connection.execute('PRAGMA foreign_key_check').fetchall() == []
+                stop()
+            start(erase=True)
+            assert bob.request('/api/session') == b
+            assert bob.request('/api/messages') == []
+            assert int(bob.last_headers['X-Webchat-History-Revision']) == revision + 1
+            bob.request('/api/files/' + files[0]['id'], expected=404)
             stop()
             cleaned = subprocess.run([str(ROOT / 'webchat'), '--db', db, '--clean'], capture_output=True, text=True, timeout=5)
             assert cleaned.returncode == 0, cleaned.stderr
@@ -364,7 +409,48 @@ def main():
             register(guest, 'ALICE', invite(), expected=409)
             if '--browser' in sys.argv:
                 from browser import run
-                run(invite())
+                def purge_browser_message():
+                    stop()
+                    with closing(sqlite3.connect(db)) as connection, connection:
+                        connection.execute("UPDATE messages SET created='2000-01-01T00:00:00.000Z' WHERE text='picker.txt'")
+                    start(retention=6)
+
+                def erase_browser_history():
+                    subprocess.run([str(ROOT / 'webchat'), '--db', db, '--erase-now'],
+                                   check=True, timeout=5)
+                    assert process.poll() is None
+
+                run(invite(), purge_browser_message, erase_browser_history)
+            erase_path = '/api/messages/erase-mine'
+            guest.request(erase_path, {}, expected=401)
+            b = register(bob, 'Bob', invite())
+            login(bob, 'Bob')
+            own_text = alice.request('/api/messages', {'text': 'Alice contribution', 'client_message_id': 'erase-test'})
+            own_file = alice.upload('alice.bin', b'alice', 'erase-file')
+            keep_text = bob.request('/api/messages', {'text': 'Bob contribution', 'client_message_id': 'erase-test'})
+            keep_file = bob.upload('bob.bin', b'bob', 'erase-file')
+            bob.request('/api/messages')
+            revision = int(bob.last_headers['X-Webchat-History-Revision'])
+            alice.request(erase_path, {}, headers={}, expected=403)
+            alice.request(erase_path, {'nick': 'Bob'}, expected=400)
+            alice.request(erase_path, {})
+            for viewer in (alice, bob):
+                assert viewer.request('/api/messages') == [keep_text, keep_file]
+                assert int(viewer.last_headers['X-Webchat-History-Revision']) == revision + 1
+                viewer.request('/api/files/' + own_file['id'], expected=404)
+                assert viewer.request('/api/files/' + keep_file['id']) == b'bob'
+            assert alice.request('/api/session') == renewed
+            with closing(sqlite3.connect(db)) as connection:
+                assert connection.execute('SELECT 1 FROM messages WHERE id=?', (own_text['id'],)).fetchone() is None
+                assert connection.execute('PRAGMA foreign_key_check').fetchall() == []
+            assert bob.request('/api/session') == b
+            assert bob.request('/api/messages') == [keep_text, keep_file]
+            subprocess.run([str(ROOT / 'webchat'), '--db', db, '--erase-now'], check=True, timeout=5)
+            assert process.poll() is None
+            assert bob.request('/api/session') == b
+            assert bob.request('/api/messages') == []
+            assert int(bob.last_headers['X-Webchat-History-Revision']) == revision + 2
+            bob.request('/api/files/' + keep_file['id'], expected=404)
             old_cookie = next(iter(alice.jar)).value
             alice.request('/api/logout', {}, headers={}, expected=403)
             alice.request('/api/logout', {})
@@ -381,6 +467,28 @@ def main():
                 return True
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                 assert sum(pool.map(redeem, ('RaceOne', 'RaceTwo'))) == 1
+            admin = [str(ROOT / 'webchat'), '--db', db]
+            listing = subprocess.check_output(admin + ['--query-users'], text=True, timeout=5)
+            assert 'Bob\tactive' in listing.splitlines()
+            historical = bob.upload('keep-after-delete.bin', b'keep', 'delete-user-test')
+            subprocess.run(admin + ['--delete-user', 'bOB'], check=True, timeout=5)
+            assert process.poll() is None
+            bob.request('/api/session', expected=401)
+            login(bob, 'Bob', expected=401)
+            login(alice, 'Alice')
+            assert all(p['nick'] != 'Bob' for p in alice.request('/api/participants'))
+            assert alice.request('/api/messages') == [historical]
+            assert alice.request('/api/files/' + historical['id']) == b'keep'
+            new_bob = register(bob, 'Bob', invite())
+            assert new_bob['id'] != b['id']
+            reset_link = invite('Bob')
+            listing = subprocess.check_output(admin + ['--query-users'], text=True, timeout=5)
+            assert 'Bob\tlocked' in listing.splitlines()
+            subprocess.run(admin + ['--delete-user', 'Bob'], check=True, timeout=5)
+            register(bob, 'Bob', reset_link, expected=410)
+            missing = subprocess.run(admin + ['--delete-user', 'Bob'], capture_output=True, timeout=5)
+            assert missing.returncode != 0
+            assert 'Bob' not in subprocess.check_output(admin + ['--query-users'], text=True, timeout=5)
             print('PASS: password login, invite expiry and concurrent redemption, account reset, chat, migration, binary and empty attachments, size/quota limits, safe downloads, concurrent retries, restart persistence and full database reset')
         finally:
             if process is not None and process.poll() is None:

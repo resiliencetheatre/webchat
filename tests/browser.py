@@ -10,7 +10,7 @@ import tempfile
 import time
 
 
-def run(registration_url):
+def run(registration_url, purge_message, erase_history):
     firefox = shutil.which('firefox')
     if not firefox:
         raise RuntimeError('Firefox is required for --browser')
@@ -165,6 +165,16 @@ def run(registration_url):
                 assert script("return document.getElementById('upload-status').textContent.includes('exceeds 2 MiB');")
                 command('WebDriver:SetWindowRect', {'width': 500, 'height': 900})
                 assert script('return document.documentElement.scrollWidth <= window.innerWidth;')
+                script("document.getElementById('text').value='Keep this draft';")
+                assert script("return document.getElementById('retention').textContent === 'Auto-erase off';")
+                purge_message()
+                wait("document.getElementById('retention').textContent === 'Auto-erase: 6 h'")
+                wait("!Array.from(document.querySelectorAll('#messages a')).some(a => a.download === 'picker.txt')")
+                wait("Array.from(document.querySelectorAll('#messages a')).some(a => a.download === 'preview.png')")
+                assert script("return document.getElementById('text').value === 'Keep this draft';")
+                erase_history()
+                wait("document.getElementById('messages').children.length === 0")
+                assert script("return document.getElementById('text').value === 'Keep this draft';")
                 script("document.getElementById('logout').click();")
                 wait("!document.getElementById('join').hidden && document.getElementById('room').hidden")
                 assert script("return location.pathname === '/' && location.hash === '';")

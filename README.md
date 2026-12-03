@@ -42,8 +42,8 @@ using the same database:
 
 Send the printed URL privately to the intended user. The link allows one
 successful registration within one hour. The recipient chooses a nick of
-1–24 ASCII letters, digits, underscores or hyphens and a password of 12–256
-UTF-8 bytes, then logs in. Nick uniqueness is case-insensitive.
+1–24 ASCII letters, digits, underscores or hyphens and a password of at least
+6 characters and at most 256 UTF-8 bytes, then logs in. Nick uniqueness is case-insensitive.
 For a different public address, pass `--base-url https://chat.example.test`.
 The default is loopback on port 8080, or the port given to the CLI.
 
@@ -61,7 +61,8 @@ issue another. There is no self-service password recovery.
 On up to 30 login attempts per minute across the daemon, passwords are
 verified with salted scrypt. Sessions last 30 days and use a host-only
 `HttpOnly; SameSite=Lax; Path=/` cookie. Clearing cookies requires logging
-in again. Cookies are scoped to a host, regardless of port. The database
+in again. You can log in on multiple devices at once. Logout ends only the
+current session. Cookies are scoped to a host, regardless of port. The database
 stores digests of session and invite secrets. Invite secrets travel in
 the URL fragment and the registration POST body.
 
@@ -73,6 +74,64 @@ Back up the database with SQLite's backup API or stop the daemon before copying
 it; WAL files may contain committed data while it runs. Protect the database
 and backups: they contain chat history and identity mappings. Newly created
 files use a restrictive umask.
+
+## List or delete accounts
+
+Run these commands from a second terminal using the running daemon's database:
+
+```sh
+./webchat --db ./chat.db --query-users
+./webchat --db ./chat.db --delete-user Alice
+```
+
+The list shows nicks and their account status. A locked account needs a
+password setup or reset link. Deleting a user revokes their password, all
+sessions, and any pending reset link. The nick leaves the participant list and
+can be registered again with a new invite. Existing messages and attachments
+remain under the original author identity. A new account with the same nick
+cannot control the previous account's messages.
+
+## Automatic history retention
+
+Start the daemon with a retention window of 6, 12, 24, or 48 hours.
+
+```sh
+./webchat --db ./chat.db --retention-hours 24
+```
+
+The daemon purges expired messages and their attachments at startup and checks
+again about once a minute while running. The window rolls forward based on each
+message’s server timestamp. Accounts, sessions, and registration links stay in
+place. Omit the option to keep history indefinitely. Set it in the daemon's
+startup command to keep it enabled across restarts.
+
+Open tabs clear and reload the message list on the next successful poll after
+a purge. Drafts and in-progress uploads stay in place. SQLite can reuse
+the freed space for new data. The database file may stay the same size, and
+backups retain whatever they captured.
+
+## Erase your own messages
+
+Click **Erase My Messages** beside **Log out**. The server immediately deletes
+all existing messages and attachments from your account. Other participants'
+messages stay in place. Every open tab refreshes its history on its next
+successful poll.
+
+## Erase all history
+
+Run this one-shot command from a second terminal using the same database as the
+running daemon:
+
+```sh
+./webchat --db ./chat.db --erase-now
+```
+
+It deletes all messages and attachments, then exits. The daemon keeps serving
+and accounts, sessions, and registration links stay intact. Open tabs clear
+and reload their message lists on the next successful poll, keeping drafts.
+
+To erase history each time the daemon starts, pass `--erase-on-start` to the
+daemon's startup command. That flag can be combined with `--retention-hours`.
 
 ## Reset chat data
 
@@ -174,9 +233,9 @@ preview and keep a separate download link. Every participant in the shared room 
 
 Attachments are stored as SQLite BLOBs in the same database as chat history.
 Each file and its message commit atomically. Restarting preserves attachments;
-no upload directory or new dependency is needed. Existing schema v1–v3 databases
-are automatically migrated to v4, preserving sessions and messages. Back up the
-database before upgrading; the old daemon cannot open schema v4.
+no upload directory or new dependency is needed. Existing schema v1–v4 databases
+are automatically migrated to v5, preserving sessions and messages. Back up the
+database before upgrading; the old daemon cannot open schema v5.
 
 The default total attachment quota is **100 MiB**. To change it:
 
@@ -214,6 +273,7 @@ comes only from the session cookie. Uploads and downloads both require a session
 | `GET /api/messages` | Latest 50 messages, ascending server ID |
 | `GET /api/messages?after=123` | Up to 50 newer messages, ascending; empty array is success |
 | `POST /api/messages` | `text`, `client_message_id`; returns committed message; identical retry returns original, changed text with same key returns 409 |
+| `POST /api/messages/erase-mine` | Empty body. Deletes the signed-in account's messages and attachments |
 | `POST /api/files` | Multipart fields `client_message_id` and `file`; returns committed attachment message; identical filename and bytes with the same key return the original; changed content or message type returns 409 |
 | `GET /api/files/<id>` | Authenticated binary download; attachment ID is the associated message ID; missing file returns 404 |
 
@@ -226,7 +286,7 @@ Filenames are display data, never filesystem paths; path separators, controls,
 invalid UTF-8 and names over 255 UTF-8 bytes are rejected. IDs are decimal JSON
 strings, timestamps UTC. The client key is 1–128 ASCII letters, digits,
 underscores or hyphens, scoped to the participant. The database enforces unique
-nicknames and `(participant_id, client_message_id)` and has schema version 4.
+nicknames and `(participant_id, client_message_id)` and has schema version 5.
 
 Limits: 8 KiB encoded text request body, 2 KiB decoded UTF-8 message bytes,
 32 KiB HTTP connection memory and 64 simultaneous connections. File uploads
@@ -253,8 +313,8 @@ last received ID. Only ordered GET results are rendered or advance the cursor;
 POST acknowledgements cannot skip an unseen message. Message text is inserted
 with DOM `textContent`. Failed sends retain their key and text for the Retry
 button; keep the tab open to retry an uncertain send. Reloading abandons that
-pending retry. History is persistent and unbounded; browser DOM history grows
-for the lifetime of a tab.
+pending retry. History is kept indefinitely by default. Message polls include an
+`X-Webchat-History-Revision` header that changes after history is purged.
 
 ## Possible extensions
 

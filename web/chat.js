@@ -1,6 +1,7 @@
 'use strict';
 const $ = id => document.getElementById(id);
 let cursor = null, polling = false, joined = false, pending = null;
+let historyRevision = null;
 let delay = 2000, pollTimer = null;
 const seen = new Set();
 let ownId = null, rosterSnapshot = null;
@@ -17,15 +18,21 @@ function renderParticipants(people) {
   $('participant-list').replaceChildren(...items);
 }
 function status(text) { $('status').textContent = text; }
-async function api(path, fields) {
+async function api(path, fields, readHistoryRevision = false) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
     const options = {credentials: 'same-origin', cache: 'no-store', signal: controller.signal};
     if (fields) Object.assign(options, {method: 'POST', headers: {'X-Webchat': '1', 'Content-Type': 'application/x-www-form-urlencoded'}, body: new URLSearchParams(fields).toString()});
     const response = await fetch(path, options);
+    const hours = response.headers.get('X-Webchat-Retention-Hours');
+    if (hours !== null) {
+      $('retention').textContent = hours === '0' ? 'Auto-erase off' : 'Auto-erase: ' + hours + ' h';
+      $('retention').hidden = false;
+    }
     const body = await response.json();
     if (!response.ok) { const e = new Error(body.error || 'Request failed'); e.code = response.status; throw e; }
+    if (readHistoryRevision) return {messages: body, revision: response.headers.get('X-Webchat-History-Revision')};
     return body;
   } finally { clearTimeout(timer); }
 }
@@ -66,6 +73,7 @@ function enter(person) {
   rosterSnapshot = null;
   $('identity').textContent = person.nick;
   $('logout').hidden = false;
+  $('erase-mine').hidden = false;
   status('');
   $('join').hidden = true;
   $('room').hidden = false;
@@ -77,13 +85,22 @@ async function poll() {
   clearTimeout(pollTimer);
   polling = true;
   try {
-    let page;
-    do {
-      page = await api('/api/messages' + (cursor === null ? '' : '?after=' + cursor));
-      for (const m of page) { render(m); cursor = m.id; }
+    for (;;) {
+      const after = cursor === null ? '' : '?after=' + cursor;
+      const {messages, revision} = await api('/api/messages' + after, undefined, true);
+      if (historyRevision !== null && revision !== historyRevision) {
+        historyRevision = revision;
+        cursor = null;
+        seen.clear();
+        $('messages').replaceChildren();
+        continue;
+      }
+      historyRevision = revision;
+      for (const m of messages) { render(m); cursor = m.id; }
       // An empty initial history still establishes a cursor for reconnects.
       if (cursor === null) cursor = '0';
-    } while (page.length === 50);
+      if (messages.length < 50) break;
+    }
     renderParticipants(await api('/api/participants'));
     delay = 2000;
     $('connection').textContent = 'Connected';
@@ -93,6 +110,7 @@ async function poll() {
       $('connection').textContent = '';
       $('identity').textContent = '';
       $('logout').hidden = true;
+      $('erase-mine').hidden = true;
       status('Session expired. Log in again.');
     } else { $('connection').textContent = 'Reconnecting…'; delay = Math.min(delay * 2, 30000); }
   } finally {
@@ -240,6 +258,19 @@ $('discard-files').addEventListener('click', () => {
   $('upload-status').textContent = '';
   showTransferState();
 });
+$('erase-mine').addEventListener('click', async () => {
+  const button = $('erase-mine');
+  button.disabled = true;
+  try {
+    await api('/api/messages/erase-mine', {});
+    status('');
+    poll();
+  } catch (e) {
+    status(e.message);
+  } finally {
+    button.disabled = false;
+  }
+});
 $('logout').addEventListener('click', async () => {
   const button = $('logout');
   button.disabled = true;
@@ -318,7 +349,7 @@ $('send-form').addEventListener('submit', async event => {
       await api('/api/register/check', {token: registrationToken});
       $('auth-submit').textContent = 'Register';
       $('password').autocomplete = 'new-password';
-      status('Enter your nick and a password of at least 12 UTF-8 bytes.');
+      status('Enter your nick and a password of at least 6 characters.');
     } catch (e) {
       showLogin();
       status(e.code === 410 ? e.message : 'Could not check the registration link. Open it again to retry.');

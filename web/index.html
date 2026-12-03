@@ -2,7 +2,7 @@
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Local chat</title><link rel="stylesheet" href="/chat.css"><script src="/chat.js" defer></script></head>
 <body><main>
-<header><div><h1>Local chat</h1></div><div class="account-controls"><button id="logout" type="button" hidden>Log out</button><div class="identity-block"><span id="identity"></span><span id="connection" role="status"></span></div></div></header>
+<header><div class="chat-heading"><h1>Local chat</h1><small id="retention" hidden></small></div><div class="account-controls"><button id="erase-mine" type="button" class="danger-button" hidden>Erase My Messages</button><button class="danger-button" id="logout" type="button" hidden>Log out</button><div class="identity-block"><span id="identity"></span><span id="connection" role="status"></span></div></div></header>
 <p id="status" role="status">Connecting…</p>
 <section id="join" hidden>
 <form id="nick-form">

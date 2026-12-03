@@ -26,6 +26,7 @@ static sqlite3_int64 file_quota=100LL*1024*1024;
 static unsigned active_uploads,active_downloads;
 static sqlite3 *db;
 static int secure_cookie;
+static int retention_hours;
 static volatile sig_atomic_t stopping;
 struct request {
     size_t len; int overflow; char body[BODY_LIMIT+1];
@@ -44,7 +45,7 @@ static sqlite3_stmt *prepare(const char *s) {
     return st;
 }
 static void bind_text(sqlite3_stmt *st,int i,const char *s) { sqlite3_bind_text(st,i,s,-1,SQLITE_TRANSIENT); }
-static enum MHD_Result reply(struct MHD_Connection *c,unsigned code,const char *body,const char *mime,const char *cookie) {
+static enum MHD_Result reply_with_revision(struct MHD_Connection *c,unsigned code,const char *body,const char *mime,const char *cookie,const char *revision) {
     struct MHD_Response *r=MHD_create_response_from_buffer(strlen(body),(void *)body,MHD_RESPMEM_MUST_COPY);
     if(!r) return MHD_NO;
     MHD_add_response_header(r,"Content-Type",mime);
@@ -53,8 +54,15 @@ static enum MHD_Result reply(struct MHD_Connection *c,unsigned code,const char *
     MHD_add_response_header(r,"Referrer-Policy","no-referrer");
     MHD_add_response_header(r,"Content-Security-Policy","default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
     if(cookie) MHD_add_response_header(r,"Set-Cookie",cookie);
+    char retention[12];
+    snprintf(retention,sizeof retention,"%d",retention_hours);
+    MHD_add_response_header(r,"X-Webchat-Retention-Hours",retention);
+    if(revision) MHD_add_response_header(r,"X-Webchat-History-Revision",revision);
     enum MHD_Result result=MHD_queue_response(c,code,r);
     MHD_destroy_response(r); return result;
+}
+static enum MHD_Result reply(struct MHD_Connection *c,unsigned code,const char *body,const char *mime,const char *cookie) {
+    return reply_with_revision(c,code,body,mime,cookie,NULL);
 }
 static enum MHD_Result error(struct MHD_Connection *c,unsigned code,const char *msg) {
     char b[256]; snprintf(b,sizeof b,"{\"error\":\"%s\"}",msg);
@@ -186,7 +194,12 @@ static int password_hash(const char *password,const unsigned char *salt,unsigned
 }
 static int valid_password(const char *s,size_t min) {
     size_t n=strlen(s);
-    return n>=min&&n<=256&&utf8(s);
+    if(n<min||n>256||!utf8(s)) return 0;
+    size_t characters=0;
+    for(const unsigned char *p=(const unsigned char *)s;*p;p++) {
+        if((*p&0xc0)!=0x80) characters++;
+    }
+    return characters>=min;
 }
 static enum MHD_Result login(struct MHD_Connection *c,char *body) {
     char *nick,*password;
@@ -269,8 +282,8 @@ static enum MHD_Result check_invite(struct MHD_Connection *c,char *body) {
 static enum MHD_Result register_account(struct MHD_Connection *c,char *body) {
     char *nick,*password,*token;
     if(!form_fields(body,"nick",&nick,"password",&password,"token",&token)||
-       !valid_ascii(nick,24)||!valid_password(password,12)||strlen(token)!=64||!valid_ascii(token,64))
-        return error(c,400,"Use a valid nick and a password of 12 to 256 UTF-8 bytes");
+       !valid_ascii(nick,24)||!valid_password(password,6)||strlen(token)!=64||!valid_ascii(token,64))
+        return error(c,400,"Use a valid nick and a password of at least 6 characters and at most 256 UTF-8 bytes");
     unsigned char hash[SHA256_DIGEST_LENGTH],credential[CREDENTIAL_SIZE];
     digest(token,hash);
     if(!sql("BEGIN IMMEDIATE")) return error(c,503,"Database busy");
@@ -313,6 +326,61 @@ fail:
     sql("ROLLBACK"); return error(c,500,"Could not register account");
 }
 
+/* Caller holds the write transaction. Keep retired author rows for history. */
+static int revoke_account(sqlite3_int64 id,int retire) {
+    const char *statements[]={
+        retire?"UPDATE participants SET credential=NULL,retired=1 WHERE id=?":
+               "UPDATE participants SET credential=NULL WHERE id=?",
+        "DELETE FROM sessions WHERE participant_id=?",
+        "DELETE FROM invites WHERE participant_id=?"
+    };
+    for(size_t i=0;i<sizeof statements/sizeof *statements;i++) {
+        sqlite3_stmt *st=prepare(statements[i]);
+        if(!st) return 0;
+        int rc=sqlite3_bind_int64(st,1,id);
+        if(rc==SQLITE_OK) rc=sqlite3_step(st);
+        sqlite3_finalize(st);
+        if(rc!=SQLITE_DONE) return 0;
+    }
+    return 1;
+}
+
+static int query_users(void) {
+    sqlite3_stmt *st=prepare("SELECT nick,credential IS NOT NULL FROM participants WHERE retired=0 ORDER BY nick");
+    if(!st) goto fail;
+    puts("NICK\tSTATUS");
+    int rc;
+    while((rc=sqlite3_step(st))==SQLITE_ROW)
+        printf("%s\t%s\n",sqlite3_column_text(st,0),sqlite3_column_int(st,1)?"active":"locked");
+    sqlite3_finalize(st);
+    if(rc==SQLITE_DONE) return fflush(stdout)==0;
+fail:
+    fprintf(stderr,"Could not query users: %s\n",sqlite3_errmsg(db));
+    return 0;
+}
+
+static int delete_user(const char *nick) {
+    if(!sql("BEGIN IMMEDIATE")) goto fail;
+    sqlite3_stmt *st=prepare("SELECT id FROM participants WHERE nick=? AND retired=0");
+    if(!st) goto fail;
+    bind_text(st,1,nick);
+    int rc=sqlite3_step(st);
+    sqlite3_int64 id=rc==SQLITE_ROW?sqlite3_column_int64(st,0):0;
+    sqlite3_finalize(st);
+    if(rc==SQLITE_DONE) {
+        sql("ROLLBACK");
+        fprintf(stderr,"Nickname not found\n");
+        return 0;
+    }
+    if(rc!=SQLITE_ROW||!revoke_account(id,1)||!sql("COMMIT")) goto fail;
+    fprintf(stderr,"User deleted. Their chat history was kept.\n");
+    return 1;
+fail:
+    fprintf(stderr,"Could not delete user: %s\n",sqlite3_errmsg(db));
+    sql("ROLLBACK");
+    return 0;
+}
+
 static int create_invite(const char *origin,const char *nick) {
     char token[65]; unsigned char hash[SHA256_DIGEST_LENGTH];
     if(!random_token(token)||!sql("BEGIN IMMEDIATE")) goto fail;
@@ -327,17 +395,7 @@ static int create_invite(const char *origin,const char *nick) {
         sqlite3_finalize(st);
         if(rc==SQLITE_DONE) { sql("ROLLBACK"); fprintf(stderr,"Nickname not found\n"); return 0; }
         if(rc!=SQLITE_ROW) goto fail;
-        const char *statements[]={
-            "UPDATE participants SET credential=NULL WHERE id=?",
-            "DELETE FROM sessions WHERE participant_id=?",
-            "DELETE FROM invites WHERE participant_id=?"
-        };
-        for(size_t i=0;i<sizeof statements/sizeof *statements;i++) {
-            st=prepare(statements[i]); if(!st) goto fail;
-            sqlite3_bind_int64(st,1,target);
-            rc=sqlite3_step(st); sqlite3_finalize(st);
-            if(rc!=SQLITE_DONE) goto fail;
-        }
+        if(!revoke_account(target,0)) goto fail;
     }
     if(!sql("DELETE FROM invites WHERE expires<=unixepoch()")) goto fail;
     sqlite3_stmt *st=prepare("INSERT INTO invites(digest,participant_id,expires) VALUES(?,?,unixepoch()+3600)");
@@ -383,6 +441,31 @@ static enum MHD_Result participants(struct MHD_Connection *c) {
     if(rc!=SQLITE_DONE) { sqlite3_free(sqlite3_str_finish(s)); return error(c,500,"Database error"); }
     return json_reply(c,200,s,NULL);
 }
+static enum MHD_Result erase_my_messages(struct MHD_Connection *c,sqlite3_int64 id) {
+    if(!sql("BEGIN IMMEDIATE")) return error(c,503,"Database busy");
+    if(identity(c)!=id) {
+        sql("ROLLBACK");
+        return error(c,401,"Log in first");
+    }
+    const char *deletes[]={
+        "DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE participant_id=?)",
+        "DELETE FROM messages WHERE participant_id=?"
+    };
+    for(size_t i=0;i<sizeof deletes/sizeof *deletes;i++) {
+        sqlite3_stmt *st=prepare(deletes[i]);
+        if(!st) goto fail;
+        int rc=sqlite3_bind_int64(st,1,id);
+        if(rc==SQLITE_OK) rc=sqlite3_step(st);
+        sqlite3_finalize(st);
+        if(rc!=SQLITE_DONE) goto fail;
+    }
+    if(sqlite3_changes(db)>0&&!sql("UPDATE history_state SET revision=revision+1 WHERE id=1")) goto fail;
+    if(!sql("COMMIT")) goto fail;
+    return reply(c,200,"{}","application/json; charset=utf-8",NULL);
+fail:
+    sql("ROLLBACK");
+    return error(c,500,"Could not erase your messages");
+}
 static enum MHD_Result messages(struct MHD_Connection *c) {
     const char *after=MHD_lookup_connection_value(c,MHD_GET_ARGUMENT_KIND,"after");
     sqlite3_int64 cursor=0;
@@ -390,7 +473,15 @@ static enum MHD_Result messages(struct MHD_Connection *c) {
         if(!*after) return error(c,400,"Invalid cursor");
         for(const char *p=after;*p;p++) { if(*p<'0'||*p>'9'||cursor>(INT64_MAX-(*p-'0'))/10) return error(c,400,"Invalid cursor"); cursor=cursor*10+(*p-'0'); }
     }
-    sqlite3_stmt *st=prepare(after?
+    /* Read the revision first. A purge between these reads will be picked up
+       by the next poll rather than tagging old messages with a new revision. */
+    sqlite3_stmt *st=prepare("SELECT revision FROM history_state WHERE id=1");
+    if(!st) return error(c,500,"Database error");
+    if(sqlite3_step(st)!=SQLITE_ROW) { sqlite3_finalize(st); return error(c,500,"Database error"); }
+    char revision[32];
+    snprintf(revision,sizeof revision,"%lld",(long long)sqlite3_column_int64(st,0));
+    sqlite3_finalize(st);
+    st=prepare(after?
       "SELECT m.id,p.nick,m.text,m.created,a.filename,length(a.data) FROM messages m JOIN participants p ON p.id=m.participant_id LEFT JOIN attachments a ON a.message_id=m.id WHERE m.id>? ORDER BY m.id LIMIT 50":
       "SELECT id,nick,text,created,filename,bytes FROM (SELECT m.id,p.nick,m.text,m.created,a.filename,length(a.data) AS bytes FROM messages m JOIN participants p ON p.id=m.participant_id LEFT JOIN attachments a ON a.message_id=m.id ORDER BY m.id DESC LIMIT 50) ORDER BY id");
     if(!st) return error(c,500,"Database error");
@@ -399,7 +490,11 @@ static enum MHD_Result messages(struct MHD_Connection *c) {
     while((rc=sqlite3_step(st))==SQLITE_ROW) { if(!first) sqlite3_str_appendall(s,","); first=0; message_json(s,st); }
     sqlite3_finalize(st); sqlite3_str_appendall(s,"]");
     if(rc!=SQLITE_DONE) { sqlite3_free(sqlite3_str_finish(s)); return error(c,500,"Database error"); }
-    return json_reply(c,200,s,NULL);
+    char *body=sqlite3_str_finish(s);
+    if(!body) return error(c,500,"Out of memory");
+    enum MHD_Result result=reply_with_revision(c,200,body,"application/json; charset=utf-8",NULL,revision);
+    sqlite3_free(body);
+    return result;
 }
 static enum MHD_Result send_message(struct MHD_Connection *c,sqlite3_int64 id,char *body) {
     char *text,*key;
@@ -629,12 +724,13 @@ static enum MHD_Result handle(void *cls,struct MHD_Connection *c,const char *url
         if(!strcmp(url,"/chat.css")) return asset(c,chat_css,sizeof chat_css,"text/css; charset=utf-8");
         if(!strcmp(url,"/chat.js")) return asset(c,chat_js,sizeof chat_js,"text/javascript; charset=utf-8");
     }
+    int erase_mine=!strcmp(url,"/api/messages/erase-mine");
     int invite_check=!strcmp(url,"/api/register/check");
     int registration=!strcmp(url,"/api/register"),logout_route=!strcmp(url,"/api/logout");
     int session=!strcmp(url,"/api/session"),msgs=!strcmp(url,"/api/messages"),roster=!strcmp(url,"/api/participants");
     int file_download=!strncmp(url,"/api/files/",11),files=!strcmp(url,"/api/files");
-    if(!invite_check&&!logout_route&&!registration&&!session&&!msgs&&!roster&&!file_download&&!files) return error(c,404,"Not found");
-    if(((invite_check||registration||logout_route)&&!post)||((roster||file_download)&&!get)||files||(!get&&!post)) return error(c,405,"Method not allowed");
+    if(!erase_mine&&!invite_check&&!logout_route&&!registration&&!session&&!msgs&&!roster&&!file_download&&!files) return error(c,404,"Not found");
+    if(((erase_mine||invite_check||registration||logout_route)&&!post)||((roster||file_download)&&!get)||files||(!get&&!post)) return error(c,405,"Method not allowed");
     if(post) {
         const char *h=MHD_lookup_connection_value(c,MHD_HEADER_KIND,"X-Webchat");
         const char *ct=MHD_lookup_connection_value(c,MHD_HEADER_KIND,"Content-Type");
@@ -648,6 +744,10 @@ static enum MHD_Result handle(void *cls,struct MHD_Connection *c,const char *url
     sqlite3_int64 id=identity(c);
     if(session&&id) return participant(c,id,NULL);
     if(!id) return error(c,401,"Log in first");
+    if(erase_mine) {
+        if(r->len) return error(c,400,"Expected an empty request body");
+        return erase_my_messages(c,id);
+    }
     if(file_download) return download_file(c,url+11);
     if(roster) return participants(c);
     return get?messages(c):send_message(c,id,r->body);
@@ -667,7 +767,7 @@ static int initialize_database(void) {
     sqlite3_stmt *st=prepare("PRAGMA user_version"); int schema=-1;
     if(st&&sqlite3_step(st)==SQLITE_ROW) schema=sqlite3_column_int(st,0);
     sqlite3_finalize(st);
-    if(schema<0||schema>4||!sql("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")||
+    if(schema<0||schema>5||!sql("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")||
        (schema==0&&!sql("BEGIN IMMEDIATE; CREATE TABLE participants(id INTEGER PRIMARY KEY,nick TEXT NOT NULL COLLATE NOCASE UNIQUE CHECK(length(nick) BETWEEN 1 AND 24 AND nick NOT GLOB '*[^A-Za-z0-9_-]*')); CREATE TABLE sessions(digest BLOB PRIMARY KEY CHECK(length(digest)=32),participant_id INTEGER NOT NULL REFERENCES participants(id)); CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT,participant_id INTEGER NOT NULL REFERENCES participants(id),client_message_id TEXT NOT NULL CHECK(length(client_message_id) BETWEEN 1 AND 128),text TEXT NOT NULL CHECK(length(CAST(text AS BLOB)) BETWEEN 1 AND 2048),created TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')),UNIQUE(participant_id,client_message_id)); PRAGMA user_version=1; COMMIT;"))) {
         fprintf(stderr,"Database initialization failed: %s\n",sqlite3_errmsg(db)); return 0;
     }
@@ -696,25 +796,82 @@ static int initialize_database(void) {
         fprintf(stderr,"Account migration failed: %s\n",sqlite3_errmsg(db));
         sql("ROLLBACK"); return 0;
     }
+    if(schema<5&&!sql("BEGIN IMMEDIATE; CREATE TABLE history_state(id INTEGER PRIMARY KEY CHECK(id=1),revision INTEGER NOT NULL);"
+                      "INSERT INTO history_state VALUES(1,0); PRAGMA user_version=5; COMMIT;")) {
+        fprintf(stderr,"History migration failed: %s\n",sqlite3_errmsg(db));
+        sql("ROLLBACK"); return 0;
+    }
     return 1;
 }
 static int clean_database(void) {
-    if(!sql("BEGIN IMMEDIATE; DELETE FROM attachments; DELETE FROM messages; DELETE FROM sessions; DELETE FROM invites; DELETE FROM participants; COMMIT;")) {
+    if(!sql("BEGIN IMMEDIATE; DELETE FROM attachments; DELETE FROM messages; DELETE FROM sessions; DELETE FROM invites; DELETE FROM participants; UPDATE history_state SET revision=revision+1 WHERE id=1; COMMIT;")) {
         fprintf(stderr,"Cannot clean database: %s\n",sqlite3_errmsg(db)); sql("ROLLBACK"); return 0;
     }
     fprintf(stderr,"Database cleaned: nicknames, sessions, chat history and shared files removed.\n");
     return 1;
 }
+static int erase_history(void) {
+    if(!sql("BEGIN IMMEDIATE;"
+            "DELETE FROM attachments; DELETE FROM messages;"
+            "UPDATE history_state SET revision=revision+1 WHERE id=1; COMMIT;")) {
+        fprintf(stderr,"Cannot erase history: %s\n",sqlite3_errmsg(db));
+        sql("ROLLBACK");
+        return 0;
+    }
+    fprintf(stderr,"Chat history and shared files erased.\n");
+    return 1;
+}
+/* Use one cutoff and transaction for both tables so a file cannot outlive
+   its message. Keep the message sequence for tabs with older cursors. */
+static void purge_history(sqlite3 *maintenance,int hours) {
+    time_t cutoff=time(NULL);
+    if(cutoff==(time_t)-1) return;
+    cutoff-=hours*3600;
+    struct tm utc;
+    char timestamp[32];
+    if(!gmtime_r(&cutoff,&utc)||!strftime(timestamp,sizeof timestamp,"%Y-%m-%dT%H:%M:%S.000Z",&utc)) return;
+    const char *deletes[]={
+        "DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE created<=?)",
+        "DELETE FROM messages WHERE created<=?"
+    };
+    int rc=sqlite3_exec(maintenance,"BEGIN IMMEDIATE",NULL,NULL,NULL);
+    for(size_t i=0;rc==SQLITE_OK&&i<sizeof deletes/sizeof *deletes;i++) {
+        sqlite3_stmt *st=NULL;
+        rc=sqlite3_prepare_v2(maintenance,deletes[i],-1,&st,NULL);
+        if(rc==SQLITE_OK) rc=sqlite3_bind_text(st,1,timestamp,-1,SQLITE_STATIC);
+        if(rc==SQLITE_OK) {
+            rc=sqlite3_step(st);
+            if(rc==SQLITE_DONE) rc=SQLITE_OK;
+        }
+        sqlite3_finalize(st);
+    }
+    if(rc==SQLITE_OK&&sqlite3_changes(maintenance)>0)
+        rc=sqlite3_exec(maintenance,"UPDATE history_state SET revision=revision+1 WHERE id=1",NULL,NULL,NULL);
+    if(rc==SQLITE_OK) rc=sqlite3_exec(maintenance,"COMMIT",NULL,NULL,NULL);
+    if(rc!=SQLITE_OK) {
+        fprintf(stderr,"History purge deferred (SQLite: %s)\n",sqlite3_errstr(rc));
+        sqlite3_exec(maintenance,"ROLLBACK",NULL,NULL,NULL);
+    }
+}
 int main(int argc,char **argv) {
-    const char *address="127.0.0.1",*path="chat.db"; unsigned long port=8080; int clean=0,invite=0; const char *origin=NULL,*reset_nick=NULL;
+    const char *address="127.0.0.1",*path="chat.db"; unsigned long port=8080; int clean=0,invite=0,erase_now=0,erase_on_start=0,query=0; const char *origin=NULL,*reset_nick=NULL,*deleted_nick=NULL;
     for(int i=1;i<argc;i++) {
         if(!strcmp(argv[i],"--clean")) clean=1;
+        else if(!strcmp(argv[i],"--query-users")) query=1;
+        else if(i+1<argc&&!strcmp(argv[i],"--delete-user")) deleted_nick=argv[++i];
+        else if(!strcmp(argv[i],"--erase-now")) erase_now=1;
+        else if(!strcmp(argv[i],"--erase-on-start")) erase_on_start=1;
         else if(!strcmp(argv[i],"--create-registration-url")) invite=1;
         else if(i+1<argc&&!strcmp(argv[i],"--base-url")) origin=argv[++i];
         else if(i+1<argc&&!strcmp(argv[i],"--reset-nick")) reset_nick=argv[++i];
         else if(!strcmp(argv[i],"--secure-cookie")) secure_cookie=1;
         else if(i+1<argc&&!strcmp(argv[i],"--bind")) address=argv[++i];
         else if(i+1<argc&&!strcmp(argv[i],"--db")) path=argv[++i];
+        else if(i+1<argc&&!strcmp(argv[i],"--retention-hours")) {
+            const char *value=argv[++i];
+            if(strcmp(value,"6")&&strcmp(value,"12")&&strcmp(value,"24")&&strcmp(value,"48")) goto usage;
+            retention_hours=atoi(value);
+        }
         else if(i+1<argc&&!strcmp(argv[i],"--file-quota-mib")) {
             char *end; errno=0; const char *value=argv[++i];
             unsigned long long n=strtoull(value,&end,10);
@@ -724,26 +881,57 @@ int main(int argc,char **argv) {
         else if(i+1<argc&&!strcmp(argv[i],"--port")) { char *end; errno=0; port=strtoul(argv[++i],&end,10); if(errno||!*argv[i]||*end||port<1||port>65535) goto usage; }
         else goto usage;
     }
-    if((invite&&clean)||(!invite&&(origin||reset_nick))||
-       (origin&&!valid_origin(origin))||(reset_nick&&!valid_ascii(reset_nick,24))) goto usage;
+    int command_mode=invite+clean+erase_now+query+(deleted_nick!=NULL);
+    if(command_mode>1||(command_mode&&(retention_hours||erase_on_start))||
+       (retention_hours&&(!strcmp(path,":memory:")||!*path))||(!invite&&(origin||reset_nick))||
+       (origin&&!valid_origin(origin))||(reset_nick&&!valid_ascii(reset_nick,24))||(deleted_nick&&!valid_ascii(deleted_nick,24))) goto usage;
     char local_origin[64];
     if(!origin) { snprintf(local_origin,sizeof local_origin,"http://127.0.0.1:%lu",port); origin=local_origin; }
     struct sockaddr_in addr={0}; addr.sin_family=AF_INET; addr.sin_port=htons((uint16_t)port);
     if(inet_pton(AF_INET,address,&addr.sin_addr)!=1) { fprintf(stderr,"Bind must be a numeric IPv4 address\n"); return 1; }
     umask(0077);
-    if(sqlite3_open(path,&db)!=SQLITE_OK) { fprintf(stderr,"Cannot open database\n"); sqlite3_close(db); return 1; }
+    int db_flags=query?SQLITE_OPEN_READONLY:SQLITE_OPEN_READWRITE;
+    if(!query&&!deleted_nick) db_flags|=SQLITE_OPEN_CREATE;
+    if(sqlite3_open_v2(path,&db,db_flags,NULL)!=SQLITE_OK) { fprintf(stderr,"Cannot open database\n"); sqlite3_close(db); return 1; }
+    if(query) { int ok=query_users(); sqlite3_close(db); return ok?0:1; }
     if(!initialize_database()) { sqlite3_close(db); return 1; }
     if(invite) { int ok=create_invite(origin,reset_nick); sqlite3_close(db); return ok?0:1; }
     if(clean) { int ok=clean_database(); sqlite3_close(db); return ok?0:1; }
+    if(deleted_nick) {
+        int ok=delete_user(deleted_nick);
+        sqlite3_close(db); return ok?0:1;
+    }
+    if(erase_now) { int ok=erase_history(); sqlite3_close(db); return ok?0:1; }
+    sqlite3 *maintenance=NULL;
+    if(retention_hours) {
+        /* The HTTP callbacks own db while the listener is running. */
+        if(sqlite3_open_v2(path,&maintenance,SQLITE_OPEN_READWRITE,NULL)!=SQLITE_OK||
+           sqlite3_exec(maintenance,"PRAGMA foreign_keys=ON",NULL,NULL,NULL)!=SQLITE_OK) {
+            fprintf(stderr,"Cannot open connection for history retention\n");
+            sqlite3_close(maintenance); sqlite3_close(db); return 1;
+        }
+        sqlite3_busy_timeout(maintenance,250);
+    }
+    if(erase_on_start&&!erase_history()) { sqlite3_close(maintenance); sqlite3_close(db); return 1; }
+    if(maintenance) purge_history(maintenance,retention_hours);
     signal(SIGINT,stop); signal(SIGTERM,stop);
     struct MHD_Daemon *daemon=MHD_start_daemon(MHD_USE_INTERNAL_POLLING_THREAD,(uint16_t)port,NULL,NULL,handle,NULL,
         MHD_OPTION_SOCK_ADDR,(struct sockaddr *)&addr,MHD_OPTION_CONNECTION_LIMIT,(unsigned int)64,
         MHD_OPTION_CONNECTION_TIMEOUT,(unsigned int)10,MHD_OPTION_CONNECTION_MEMORY_LIMIT,(size_t)32768,
         MHD_OPTION_NOTIFY_COMPLETED,completed,NULL,MHD_OPTION_END);
-    if(!daemon) { fprintf(stderr,"Cannot start HTTP listener\n"); sqlite3_close(db); return 1; }
+    if(!daemon) { fprintf(stderr,"Cannot start HTTP listener\n"); sqlite3_close(maintenance); sqlite3_close(db); return 1; }
     fprintf(stderr,"Webchat listening at http://%s:%lu\n",address,port);
-    while(!stopping) { struct timespec delay={0,200000000}; nanosleep(&delay,NULL); }
-    MHD_stop_daemon(daemon); sqlite3_close(db); return 0;
+    struct timespec started;
+    time_t next_purge=clock_gettime(CLOCK_MONOTONIC,&started)==0?started.tv_sec+60:0;
+    while(!stopping) {
+        struct timespec now,delay={0,200000000};
+        if(maintenance&&clock_gettime(CLOCK_MONOTONIC,&now)==0&&now.tv_sec>=next_purge) {
+            purge_history(maintenance,retention_hours);
+            next_purge=now.tv_sec+60;
+        }
+        nanosleep(&delay,NULL);
+    }
+    MHD_stop_daemon(daemon); sqlite3_close(maintenance); sqlite3_close(db); return 0;
 usage:
-    fprintf(stderr,"Usage: %s [--bind IPv4] [--port 1-65535] [--db PATH] [--secure-cookie] [--file-quota-mib N] [--clean | --create-registration-url [--base-url ORIGIN] [--reset-nick NICK]]\n",argv[0]); return 1;
+    fprintf(stderr,"Usage: %s [--bind IPv4] [--port 1-65535] [--db PATH] [--secure-cookie] [--file-quota-mib N] [--retention-hours 6|12|24|48] [--erase-on-start] [--query-users | --delete-user NICK | --erase-now | --clean | --create-registration-url [--base-url ORIGIN] [--reset-nick NICK]]\n",argv[0]); return 1;
 }
